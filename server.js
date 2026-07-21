@@ -3,15 +3,29 @@
  *
  * Клиент: свободные места → услуга → дата/время → данные → бронь
  * Мастер (@butik_43): уведомление о новой записи
+ *
+ * Railway: HTTP health на PORT + long polling Telegram
  */
 
 require('dotenv').config();
 const dns = require('dns');
 const fs = require('fs');
+const http = require('http');
 const path = require('path');
 const TelegramBot = require('node-telegram-bot-api');
 const flow = require('./flow');
 const catalog = require('./catalog');
+
+// node-telegram-bot-api deprecation noise / cancel fixes
+process.env.NTBA_FIX_319 = process.env.NTBA_FIX_319 || '1';
+process.env.NTBA_FIX_350 = process.env.NTBA_FIX_350 || '1';
+
+const IS_RAILWAY = Boolean(
+  process.env.RAILWAY_ENVIRONMENT ||
+    process.env.RAILWAY_PROJECT_ID ||
+    process.env.RAILWAY_SERVICE_ID
+);
+const PORT = Number(process.env.PORT) || 3000;
 
 // Windows / сети: предпочитаем IPv4 к api.telegram.org
 try {
@@ -41,17 +55,28 @@ let ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID
   ? String(process.env.ADMIN_CHAT_ID).trim()
   : '';
 
+/**
+ * Прокси только если явно задан и не localhost на Railway
+ * (на Railway Telegram доступен напрямую)
+ */
 function resolveProxy() {
-  const fromEnv =
+  const fromEnv = (
     process.env.TELEGRAM_PROXY ||
     process.env.HTTPS_PROXY ||
     process.env.HTTP_PROXY ||
     process.env.https_proxy ||
     process.env.http_proxy ||
-    '';
-  if (fromEnv) return fromEnv.trim();
-  // локальный прокси (Clash / v2rayN) — только если явно нужен, не навязываем
-  return '';
+    ''
+  ).trim();
+  if (!fromEnv) return '';
+  const isLocal =
+    /127\.0\.0\.1|localhost|0\.0\.0\.0/i.test(fromEnv) ||
+    fromEnv.includes('[::1]');
+  if (IS_RAILWAY && isLocal) {
+    console.log('ℹ️  Локальный прокси на Railway игнорируется — прямое подключение');
+    return '';
+  }
+  return fromEnv;
 }
 
 const PROXY_URL = resolveProxy();
@@ -60,7 +85,11 @@ if (PROXY_URL) {
   process.env.HTTP_PROXY = process.env.HTTP_PROXY || PROXY_URL;
 }
 
-const DATA_DIR = path.join(__dirname, 'data');
+// Persistent volume on Railway if mounted, else local data/
+const DATA_DIR =
+  process.env.DATA_DIR ||
+  process.env.RAILWAY_VOLUME_MOUNT_PATH ||
+  path.join(__dirname, 'data');
 const BOOKINGS_FILE = path.join(DATA_DIR, 'bookings.json');
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
 const ADMIN_FILE = path.join(DATA_DIR, 'admin.json');
@@ -512,16 +541,46 @@ async function finalizeBooking(instance, chatId, draft) {
   }
 }
 
+/* ========== HTTP health (Railway) ========== */
+
+function startHealthServer() {
+  const server = http.createServer((req, res) => {
+    const url = req.url || '/';
+    if (url === '/health' || url === '/' || url.startsWith('/health?')) {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          service: 'lane-salon-bot',
+          bot: Boolean(BOT_TOKEN),
+          admin: Boolean(ADMIN_CHAT_ID),
+          railway: IS_RAILWAY,
+          uptime: Math.floor(process.uptime()),
+        })
+      );
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.end('Not found');
+  });
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`💗 HTTP health http://0.0.0.0:${PORT}/health`);
+  });
+
+  server.on('error', (err) => {
+    console.error('HTTP server error:', err.message);
+  });
+
+  return server;
+}
+
 /* ========== Init ========== */
 
 ensureData();
-
-if (!BOT_TOKEN || BOT_TOKEN.length < 20) {
-  console.error('❌ BOT_TOKEN не задан. Пропишите токен в .env');
-  process.exit(1);
-}
-
+console.log(`📁 DATA_DIR: ${DATA_DIR}`);
 console.log(`🌐 Прокси: ${PROXY_URL || 'нет (прямое подключение)'}`);
+console.log(`☁️  Railway: ${IS_RAILWAY ? 'yes' : 'no'}`);
 console.log(`👑 Админ username: @${ADMIN_USERNAME}`);
 if (ADMIN_CHAT_ID) console.log(`👑 ADMIN_CHAT_ID: ${ADMIN_CHAT_ID}`);
 else
@@ -529,12 +588,26 @@ else
     `ℹ️  ADMIN_CHAT_ID пока нет — @${ADMIN_USERNAME} должен написать боту /start`
   );
 
+// Health server всегда — Railway проверяет PORT
+startHealthServer();
+
+if (!BOT_TOKEN || BOT_TOKEN.length < 20) {
+  console.error(
+    '❌ BOT_TOKEN не задан. В Railway → Variables добавьте BOT_TOKEN'
+  );
+  // Не выходим сразу: health остаётся 200, в логах видно проблему
+  // (иначе Deployment crashed без понятного uptime)
+  if (!IS_RAILWAY) process.exit(1);
+}
+
 const botOptions = {
-  polling: {
-    interval: 1000,
-    autoStart: true,
-    params: { timeout: 10 },
-  },
+  polling: BOT_TOKEN
+    ? {
+        interval: 1000,
+        autoStart: true,
+        params: { timeout: 30 },
+      }
+    : false,
   request: {
     timeout: 60000,
     forever: true,
@@ -545,30 +618,71 @@ if (PROXY_URL) {
   botOptions.request.proxy = PROXY_URL;
 }
 
-const bot = new TelegramBot(BOT_TOKEN, botOptions);
+const bot = BOT_TOKEN
+  ? new TelegramBot(BOT_TOKEN, botOptions)
+  : {
+      on() {},
+      onText() {},
+      sendMessage: async () => null,
+      answerCallbackQuery: async () => null,
+      getMe: async () => null,
+    };
 
-bot
-  .getMe()
-  .then((me) => {
-    console.log(`🤖 Бот @${me.username} запущен (id: ${me.id})`);
-  })
-  .catch((err) => {
-    console.error('❌ Ошибка Telegram getMe:', err.message);
-    console.error(
-      '   Если в РФ — укажите TELEGRAM_PROXY в .env (например http://127.0.0.1:10809)'
-    );
+if (BOT_TOKEN) {
+  bot
+    .getMe()
+    .then((me) => {
+      console.log(`🤖 Бот @${me.username} запущен (id: ${me.id})`);
+    })
+    .catch((err) => {
+      console.error('❌ Ошибка Telegram getMe:', err.message);
+      if (!IS_RAILWAY) {
+        console.error(
+          '   Если в РФ — укажите TELEGRAM_PROXY в .env (например http://127.0.0.1:10809)'
+        );
+      }
+    });
+
+  let conflictLogged = false;
+  bot.on('polling_error', (err) => {
+    const msg = err?.message || String(err);
+    // 409 = другой инстанс уже polling (локальный + Railway)
+    if (msg.includes('409') || /Conflict/i.test(msg)) {
+      if (!conflictLogged) {
+        conflictLogged = true;
+        console.error(
+          '⚠️  Conflict 409: другой процесс уже слушает этого бота.\n' +
+            '   Остановите локальный npm start / второй деплой — оставьте только Railway.'
+        );
+      }
+      return;
+    }
+    console.error('Polling error:', msg);
   });
-
-bot.on('polling_error', (err) => {
-  console.error('Polling error:', err.message);
-});
+}
 
 process.on('unhandledRejection', (err) => {
   console.error('unhandledRejection:', err?.message || err);
 });
 process.on('uncaughtException', (err) => {
+  // не роняем процесс на сетевых ошибках Telegram
   console.error('uncaughtException:', err?.message || err);
 });
+
+// Graceful stop on Railway redeploy
+function shutdown(signal) {
+  console.log(`${signal}: shutting down...`);
+  try {
+    if (bot && typeof bot.stopPolling === 'function') {
+      bot.stopPolling();
+    }
+  } catch (_) {
+    /* ignore */
+  }
+  setTimeout(() => process.exit(0), 500);
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
 
 /* —— /start —— */
 bot.onText(/\/start/, async (msg) => {

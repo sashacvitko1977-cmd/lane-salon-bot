@@ -22,7 +22,7 @@
 4. Нажимает **Забронировать место**
 5. Мастеру приходит сообщение с данными клиента
 
-## Запуск
+## Запуск локально
 
 ```bash
 cd lane-salon-bot
@@ -34,9 +34,26 @@ npm start
 
 ### Первый запуск — важно
 
-1. Запустите бота (`npm start`).
-2. С аккаунта **@butik_43** откройте бота **@Lane_salon** и нажмите **/start**.
+1. Запустите бота (`npm start` или Railway).
+2. С аккаунта **@butik_43** откройте бота **@Lane_salon_bot** и нажмите **/start**.
 3. Бот сохранит ваш chat id — с этого момента все новые записи будут приходить вам.
+
+## Railway
+
+1. New Project → Deploy from GitHub → `lane-salon-bot`
+2. **Variables** (Settings → Variables):
+
+| Variable | Value |
+|----------|--------|
+| `BOT_TOKEN` | токен от BotFather |
+| `ADMIN_USERNAME` | `butik_43` |
+| `ADMIN_CHAT_ID` | `2100696545` (опционально, ускоряет уведомления) |
+
+3. **Не** задавайте `TELEGRAM_PROXY` на Railway.
+4. **Не** запускайте бота локально параллельно — будет Conflict 409 (два polling).
+5. Redeploy → статус **Online**, health: `https://<ваш-домен>.up.railway.app/health`
+
+Опционально: добавьте Volume и `DATA_DIR=/data`, чтобы записи не сбрасывались при редеплое.
 
 ## Настройка
 
